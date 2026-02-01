@@ -145,6 +145,49 @@ impl BitTrie {
     }
 }
 
+struct PathNode {
+    v: usize,
+    parent: Option<usize>,
+}
+
+struct PathTree {
+    nodes: Vec<PathNode>,
+}
+
+impl PathTree {
+    fn new(start_v: usize) -> Self {
+        Self {
+            nodes: vec![PathNode {
+                v: start_v,
+                parent: None,
+            }],
+        }
+    }
+
+    // 新しい頂点を追加し、そのノードのインデックスを返す
+    fn append(&mut self, parent_idx: usize, v: usize) -> usize {
+        let new_idx = self.nodes.len();
+        self.nodes.push(PathNode {
+            v,
+            parent: Some(parent_idx),
+        });
+        new_idx
+    }
+
+    // 指定したインデックスから親を遡って経路（頂点リスト）を復元する
+    // ※ start は含まず、移動の軌跡だけを返すように調整
+    fn get_path(&self, mut node_idx: usize) -> Vec<usize> {
+        let mut path = Vec::new();
+        while let Some(parent_idx) = self.nodes[node_idx].parent {
+            path.push(self.nodes[node_idx].v);
+            node_idx = parent_idx;
+        }
+        path.reverse();
+        path
+    }
+}
+
+#[derive(Debug, Clone)]
 struct Route {
     from: usize, // must store (0 <= from < 10)
     to: usize, // must store (0 <= to < 10), 最後のゴミ埋めだけは from, to は不定(出力時に path しか見ないので問題なし？)
@@ -174,19 +217,42 @@ impl State {
         }
     }
 
+    fn check_add_route(&self, route: &Route) -> bool {
+        let (_, prev) = self.get_last2();
+        route.path[0] != prev as i32
+    }
+
+    fn get_ice_by_route(&self, route: &Route) -> Vec<u8> {
+        let mut ice = Vec::new();
+        for &p in &route.path {
+            if p == -1 {
+                // pass
+            } else if is_store(p as usize) {
+                return ice; // 本来はちゃんとチェック
+            } else {
+                ice.push(if self.isRed[p as usize] { 1 } else { 0 });
+            }
+        }
+        ice
+    }
+
     // path がつながっていることは前提
     fn add_route(&mut self, route: Route) {
+        let (mut curr, _) = self.get_last2();
         self.len += route.path.len();
         let mut ice = Vec::new();
         for &p in &route.path {
             if p == -1 {
-                todo!();
-            } else if is_store(p as usize) {
+                self.isRed[curr] = true;
+                continue;
+            }
+            if is_store(p as usize) {
                 self.stored[p as usize].register(&ice);
                 ice.clear();
             } else {
                 ice.push(if self.isRed[p as usize] { 1 } else { 0 });
             }
+            curr = p as usize;
         }
         self.routes.push(route);
     }
@@ -214,6 +280,10 @@ impl State {
     }
 }
 
+struct PreCompute {
+    routes: [Vec<Route>; N], // 使用する Route を決め打ち, ここにはクエリ 2 は含まれない route[i] : i から始まる route 一覧, to は route を参照
+}
+
 struct Solver {
     edges: [Vec<usize>; N],
 }
@@ -234,6 +304,51 @@ impl Solver {
             edges[b].push(a);
         }
         Self { edges }
+    }
+
+    fn pre_compute(&self, max_routes: usize, max_len: usize) -> PreCompute {
+        let mut routes = std::array::from_fn(|_| Vec::new());
+
+        for start in 0..N {
+            // (現在地, 直前の頂点, 経路のノードID)
+            let mut queue = VecDeque::new();
+            let mut tree = PathTree::new(start);
+            queue.push_back((start, start, 0));
+
+            // 訪問管理はシンプルに (現在地, 経路長, 通った木の数) くらいで
+            // 多様性を残しつつ爆発を抑える
+            let mut visited_count = vec![vec![0; max_len + 1]; N];
+
+            while let Some((curr, prev, node_id)) = queue.pop_front() {
+                if routes[start].len() >= max_routes {
+                    break;
+                }
+
+                for &next in &self.edges[curr] {
+                    if next == prev {
+                        continue;
+                    }
+
+                    let next_node_id = tree.append(node_id, next);
+                    let path = tree.get_path(next_node_id); // ここは必要最小限に
+
+                    if is_store(next) {
+                        routes[start].push(Route::new(
+                            start,
+                            next,
+                            path.iter().map(|&v| v as i32).collect(),
+                        ));
+                    } else if path.len() < max_len {
+                        // 同じ頂点に同じ長さで来るルートを数回までは許容する
+                        if visited_count[next][path.len()] < 3 {
+                            visited_count[next][path.len()] += 1;
+                            queue.push_back((next, curr, next_node_id));
+                        }
+                    }
+                }
+            }
+        }
+        PreCompute { routes }
     }
 
     fn output_state(&self, state: &State) {
@@ -263,54 +378,24 @@ impl Solver {
         state.add_route(route);
     }
 
-    fn find_route(&self, state: &State) -> Option<Route> {
-        // 残りターンでダメなら None
-        let (curr_v, prev_v) = state.get_last2();
-        let start = curr_v;
-        let mut queue = VecDeque::new();
-
-        // (現在の頂点, 1つ前の頂点, 経路, アイス構成)
-        queue.push_back((curr_v, prev_v, Vec::new(), Vec::new()));
-
-        let mut visited = std::collections::HashSet::new();
-        visited.insert((curr_v, Vec::<u8>::new()));
-
-        while let Some((curr, prev, path, ice)) = queue.pop_front() {
-            if state.len + path.len() >= T {
+    fn find_route(&self, pre: &PreCompute, state: &State) -> Option<Route> {
+        let (curr, _) = state.get_last2();
+        for route in &pre.routes[curr] {
+            if !state.check_add_route(route) {
                 continue;
             }
-            for &next in &self.edges[curr] {
-                if next == prev {
-                    continue;
-                }
-                if is_store(next) {
-                    if !state.stored[next].find(&ice) {
-                        let mut final_path = path.clone();
-                        final_path.push(next as i32);
-                        return Some(Route::new(start, next, final_path));
-                    }
-                } else {
-                    // 重いので Trie が欲しい気がする
-                    let mut next_ice = ice.clone();
-                    next_ice.push(if state.isRed[next] { 1 } else { 0 });
-
-                    let mut next_path = path.clone();
-                    next_path.push(next as i32);
-
-                    if visited.insert((next, next_ice.clone())) {
-                        if next_path.len() < 30 {
-                            queue.push_back((next, curr, next_path, next_ice));
-                        }
-                    }
-                }
+            let ice = state.get_ice_by_route(route);
+            if !state.stored[route.to].find(&ice) {
+                return Some(route.clone());
             }
         }
-        None
+        return None;
     }
 
     fn solve(&self, timer: &Timer) -> State {
+        let pre = self.pre_compute(50, 20);
         let mut state = State::new();
-        while let Some(route) = self.find_route(&state)
+        while let Some(route) = self.find_route(&pre, &state)
             && timer.get_time() < TL
         {
             state.add_route(route);
