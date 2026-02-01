@@ -25,7 +25,7 @@ impl Timer {
     }
 }
 
-pub const TL: f64 = 1.9;
+pub const TL: f64 = 1.95;
 
 fn is_store(i: usize) -> bool {
     return i < K;
@@ -237,6 +237,14 @@ impl State {
         }
     }
 
+    fn score(&self) -> usize {
+        let mut score = 0;
+        for trie in &self.stored {
+            score += trie.unique_count;
+        }
+        score
+    }
+
     fn check_add_route(&self, route: &Route) -> bool {
         if self.len + route.path.len() > T {
             return false;
@@ -296,6 +304,7 @@ struct Solver {
     edges: [Vec<usize>; N],
 }
 
+#[derive(Clone)]
 struct Policy {
     dye_thres: [usize; N],
 }
@@ -477,31 +486,114 @@ impl Solver {
                 break;
             }
         }
-        eprintln!("Generated length: {}", state.len);
+        // eprintln!("Generated length: {}", state.len);
         self.random_walk_to_fill(&mut state);
         state
     }
 
+    // fn solve(&self, timer: &Timer) -> State {
+    //     let pre = self.pre_compute(200, 20);
+    //     let mut rng = Random::new(0);
+    //     let mut best_policy = Policy { dye_thres: [0; N] };
+    //     // let mut best_policy = Policy { dye_thres: [2; N] };
+    //     for i in 0..N {
+    //         if !is_store(i) {
+    //             best_policy.dye_thres[i] = rng.get(0..8000);
+    //         }
+    //     }
+    //     let mut best_state = self.gen_ans_by_policy(&pre, &mut rng, &best_policy);
+
+    //     let mut best_score = best_state.score();
+
+    //     while timer.get_time() < TL {
+    //         // policy を少し変える
+    //         let mut new_policy = best_policy.clone();
+    //         let change_count = rng.get(1..5);
+    //         for _ in 0..change_count {
+    //             let i = rng.get(0..N);
+    //             if !is_store(i) {
+    //                 new_policy.dye_thres[i] = rng.get(0..8000);
+    //             }
+    //         }
+    //         let new_state = self.gen_ans_by_policy(&pre, &mut rng, &new_policy);
+    //         let new_score = new_state.score();
+    //         if new_score > best_score {
+    //             best_score = new_score;
+    //             best_policy = new_policy;
+    //             best_state = new_state;
+    //             // eprintln!("New best score: {}", best_score);
+    //         }
+    //     }
+    //     return best_state;
+    // }
     fn solve(&self, timer: &Timer) -> State {
-        let pre = self.pre_compute(200, 20);
-        let mut rng = Random::new(0);
-        let mut best_policy = Policy { dye_thres: [0; N] };
-        // let mut best_policy = Policy { dye_thres: [2; N] };
+        let pre = self.pre_compute(300, 20);
+        // 300 -> 1029
+        // let pre = self.pre_compute(400, 30);
+        let mut rng = Random::new(42);
+
+        // 初期設定
+        let mut best_policy = Policy {
+            dye_thres: [4000; N],
+        };
         for i in 0..N {
             if !is_store(i) {
-                best_policy.dye_thres[i] = rng.get(0..8000);
+                best_policy.dye_thres[i] = rng.get(500..8000);
             }
         }
-        let mut best_state = self.gen_ans_by_policy(&pre, &mut rng, &best_policy);
 
-        // while let Some(route) = self.find_route(&pre, &state)
-        //     && timer.get_time() < TL
-        // {
-        //     state.add_route(route);
-        // }
-        // self.random_walk_to_fill(&mut state);
-        // state
-        return best_state;
+        let mut current_policy = best_policy.clone();
+        let mut current_state = self.gen_ans_by_policy(&pre, &mut rng, &current_policy);
+        let mut current_score = current_state.score();
+
+        let mut best_state = current_state;
+        let mut best_score = current_score;
+
+        // 焼きなましパラメータ
+        let start_temp: f64 = 10.0; // スコア差に対してどれくらい許容するか
+        let end_temp: f64 = 0.1;
+
+        let mut iter = 0;
+        while timer.get_time() < TL {
+            iter += 1;
+            let time_ratio = timer.get_time() / TL;
+            let temp = start_temp + (end_temp - start_temp) * time_ratio;
+
+            // --- 近傍操作 ---
+            let mut next_policy = current_policy.clone();
+            let change_count = rng.get(2..8); // あまり変えすぎないのがコツ
+            for _ in 0..change_count {
+                let i = rng.get(K..N);
+                // 現在値から少しずらす(pm1000)か、完全に新しくするか
+                if rng.get_f() < 0.7 {
+                    let diff = rng.get(0..2001) as i32 - 1000;
+                    next_policy.dye_thres[i] =
+                        (next_policy.dye_thres[i] as i32 + diff).max(500).min(9500) as usize;
+                } else {
+                    next_policy.dye_thres[i] = rng.get(500..9500);
+                }
+            }
+
+            // --- 評価 ---
+            let next_state = self.gen_ans_by_policy(&pre, &mut rng, &next_policy);
+            let next_score = next_state.score();
+
+            // --- 受理判定 (焼きなまし) ---
+            let score_diff = next_score as f64 - current_score as f64;
+            // 改悪でも確率的に受理
+            if score_diff >= 0.0 || rng.get_f() < (score_diff / temp).exp() {
+                current_score = next_score;
+                current_policy = next_policy;
+
+                if current_score > best_score {
+                    best_score = current_score;
+                    best_state = next_state;
+                    eprintln!("Iter: {}, New best score: {}", iter, best_score);
+                }
+            }
+        }
+        eprintln!("Total iterations: {}", iter);
+        best_state
     }
 }
 
