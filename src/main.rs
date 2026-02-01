@@ -4,6 +4,29 @@ const N: usize = 100;
 const K: usize = 10;
 const T: usize = 10000;
 
+use std::time::SystemTime;
+
+pub struct Timer {
+    start: SystemTime,
+}
+
+impl Timer {
+    pub fn new() -> Timer {
+        Timer {
+            start: SystemTime::now(),
+        }
+    }
+
+    pub fn get_time(&self) -> f64 {
+        let elapsed = self.start.elapsed().expect("Time elapsed failed");
+        let elapsed_secs = elapsed.as_secs() as f64;
+        let elapsed_micros = elapsed.subsec_micros() as f64;
+        elapsed_secs + elapsed_micros / 1_000_000.0
+    }
+}
+
+pub const TL: f64 = 1.9;
+
 fn is_store(i: usize) -> bool {
     return i < K;
 }
@@ -285,9 +308,11 @@ impl Solver {
         None
     }
 
-    fn solve(&self) -> State {
+    fn solve(&self, timer: &Timer) -> State {
         let mut state = State::new();
-        while let Some(route) = self.find_route(&state) {
+        while let Some(route) = self.find_route(&state)
+            && timer.get_time() < TL
+        {
             state.add_route(route);
         }
         self.random_walk_to_fill(&mut state);
@@ -296,7 +321,8 @@ impl Solver {
 }
 
 fn main() {
+    let timer = Timer::new();
     let solver = Solver::new();
-    let state = solver.solve();
+    let state = solver.solve(&timer);
     solver.output_state(&state);
 }
