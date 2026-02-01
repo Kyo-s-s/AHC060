@@ -1,6 +1,12 @@
+use std::collections::{HashMap, VecDeque};
+
 const N: usize = 100;
 const K: usize = 10;
 const T: usize = 10000;
+
+fn is_store(i: usize) -> bool {
+    return i < K;
+}
 
 extern crate rand;
 
@@ -101,6 +107,19 @@ impl BitTrie {
             self.unique_count += 1;
         }
     }
+
+    fn find(&self, bits: &[u8]) -> bool {
+        let mut curr = 0;
+        for &b in bits {
+            let b = b as usize;
+            if let Some(next) = self.nodes[curr].children[b] {
+                curr = next;
+            } else {
+                return false;
+            }
+        }
+        self.nodes[curr].terminal_count > 0
+    }
 }
 
 struct Route {
@@ -132,9 +151,43 @@ impl State {
         }
     }
 
+    // path がつながっていることは前提
     fn add_route(&mut self, route: Route) {
         self.len += route.path.len();
+        let mut ice = Vec::new();
+        for &p in &route.path {
+            if p == -1 {
+                todo!();
+            } else if is_store(p as usize) {
+                self.stored[p as usize].register(&ice);
+                ice.clear();
+            } else {
+                ice.push(if self.isRed[p as usize] { 1 } else { 0 });
+            }
+        }
         self.routes.push(route);
+    }
+
+    fn get_last2(&self) -> (usize, usize) {
+        if self.routes.is_empty() {
+            return (0, 0);
+        }
+        if self.routes.last().unwrap().path.len() == 1 {
+            let curr = *self.routes.last().unwrap().path.last().unwrap() as usize;
+            let prev = if self.routes.len() >= 2 {
+                let r = &self.routes[self.routes.len() - 2];
+                *r.path.last().unwrap() as usize
+            } else {
+                0
+            };
+            return (curr, prev);
+        }
+        self.routes.last().map_or((0, 0), |r| {
+            (
+                *r.path.iter().rev().nth(0).unwrap_or(&0) as usize,
+                *r.path.iter().rev().nth(1).unwrap_or(&0) as usize,
+            )
+        })
     }
 }
 
@@ -171,12 +224,7 @@ impl Solver {
 
     fn random_walk_to_fill(&self, state: &mut State) {
         let mut rng = Random::new(0);
-        let (mut curr, mut prev) = state.routes.last().map_or((0, 0), |r| {
-            (
-                *r.path.iter().rev().nth(0).unwrap_or(&0) as usize,
-                *r.path.iter().rev().nth(1).unwrap_or(&0) as usize,
-            )
-        });
+        let (mut curr, mut prev) = state.get_last2();
         let mut route = Route::new(curr, 0, Vec::new());
         while state.len + route.path.len() < T {
             let next = loop {
@@ -192,9 +240,56 @@ impl Solver {
         state.add_route(route);
     }
 
+    fn find_route(&self, state: &State) -> Option<Route> {
+        // 残りターンでダメなら None
+        let (curr_v, prev_v) = state.get_last2();
+        let start = curr_v;
+        let mut queue = VecDeque::new();
+
+        // (現在の頂点, 1つ前の頂点, 経路, アイス構成)
+        queue.push_back((curr_v, prev_v, Vec::new(), Vec::new()));
+
+        let mut visited = std::collections::HashSet::new();
+        visited.insert((curr_v, Vec::<u8>::new()));
+
+        while let Some((curr, prev, path, ice)) = queue.pop_front() {
+            if state.len + path.len() >= T {
+                continue;
+            }
+            for &next in &self.edges[curr] {
+                if next == prev {
+                    continue;
+                }
+                if is_store(next) {
+                    if !state.stored[next].find(&ice) {
+                        let mut final_path = path.clone();
+                        final_path.push(next as i32);
+                        return Some(Route::new(start, next, final_path));
+                    }
+                } else {
+                    // 重いので Trie が欲しい気がする
+                    let mut next_ice = ice.clone();
+                    next_ice.push(if state.isRed[next] { 1 } else { 0 });
+
+                    let mut next_path = path.clone();
+                    next_path.push(next as i32);
+
+                    if visited.insert((next, next_ice.clone())) {
+                        if next_path.len() < 30 {
+                            queue.push_back((next, curr, next_path, next_ice));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn solve(&self) -> State {
         let mut state = State::new();
-        // とりあえずランダムウォークで埋める
+        while let Some(route) = self.find_route(&state) {
+            state.add_route(route);
+        }
         self.random_walk_to_fill(&mut state);
         state
     }
