@@ -113,6 +113,23 @@ impl BitTrie {
 }
 
 impl BitTrie {
+    // fn register(&mut self, bits: &[u8]) {
+    //     let mut curr = 0;
+    //     for &b in bits {
+    //         let b = b as usize;
+    //         if let Some(next) = self.nodes[curr].children[b] {
+    //             curr = next;
+    //         } else {
+    //             self.nodes[curr].children[b] = Some(self.nodes.len());
+    //             curr = self.nodes.len();
+    //             self.nodes.push(Node::default());
+    //         }
+    //     }
+    //     self.nodes[curr].terminal_count += 1;
+    //     if self.nodes[curr].terminal_count == 1 {
+    //         self.unique_count += 1;
+    //     }
+    // }
     fn register(&mut self, bits: &[u8]) {
         let mut curr = 0;
         for &b in bits {
@@ -120,9 +137,12 @@ impl BitTrie {
             if let Some(next) = self.nodes[curr].children[b] {
                 curr = next;
             } else {
-                self.nodes[curr].children[b] = Some(self.nodes.len());
-                curr = self.nodes.len();
+                // 先に push して、その時のインデックス（len - 1）を使う
+                let next_idx = self.nodes.len();
                 self.nodes.push(Node::default());
+                // 親ノードの子リストを更新
+                self.nodes[curr].children[b] = Some(next_idx);
+                curr = next_idx;
             }
         }
         self.nodes[curr].terminal_count += 1;
@@ -218,22 +238,11 @@ impl State {
     }
 
     fn check_add_route(&self, route: &Route) -> bool {
+        if self.len + route.path.len() > T {
+            return false;
+        }
         let (_, prev) = self.get_last2();
         route.path[0] != prev as i32
-    }
-
-    fn get_ice_by_route(&self, route: &Route) -> Vec<u8> {
-        let mut ice = Vec::new();
-        for &p in &route.path {
-            if p == -1 {
-                // pass
-            } else if is_store(p as usize) {
-                return ice; // 本来はちゃんとチェック
-            } else {
-                ice.push(if self.isRed[p as usize] { 1 } else { 0 });
-            }
-        }
-        ice
     }
 
     // path がつながっていることは前提
@@ -261,22 +270,21 @@ impl State {
         if self.routes.is_empty() {
             return (0, 0);
         }
-        if self.routes.last().unwrap().path.len() == 1 {
-            let curr = *self.routes.last().unwrap().path.last().unwrap() as usize;
-            let prev = if self.routes.len() >= 2 {
-                let r = &self.routes[self.routes.len() - 2];
-                *r.path.last().unwrap() as usize
-            } else {
-                0
-            };
-            return (curr, prev);
-        }
-        self.routes.last().map_or((0, 0), |r| {
-            (
-                *r.path.iter().rev().nth(0).unwrap_or(&0) as usize,
-                *r.path.iter().rev().nth(1).unwrap_or(&0) as usize,
-            )
-        })
+
+        // 全てのルートの path を逆順に繋げたイテレータを作り、
+        // -1 (塗り替え操作) を除外して、純粋な頂点番号だけを後ろから 2 つ取る
+        let mut last_vertices = self
+            .routes
+            .iter()
+            .rev()
+            .flat_map(|r| r.path.iter().rev())
+            .filter(|&&p| p != -1)
+            .take(2);
+
+        let curr = *last_vertices.next().unwrap_or(&0) as usize;
+        let prev = *last_vertices.next().unwrap_or(&0) as usize;
+
+        (curr, prev)
     }
 }
 
@@ -286,6 +294,10 @@ struct PreCompute {
 
 struct Solver {
     edges: [Vec<usize>; N],
+}
+
+struct Policy {
+    dye_thres: [usize; N],
 }
 
 impl Solver {
@@ -348,6 +360,10 @@ impl Solver {
                 }
             }
         }
+        // routes 短い順に sort
+        for rts in &mut routes {
+            rts.sort_by_key(|r| r.path.len());
+        }
         PreCompute { routes }
     }
 
@@ -378,30 +394,114 @@ impl Solver {
         state.add_route(route);
     }
 
-    fn find_route(&self, pre: &PreCompute, state: &State) -> Option<Route> {
+    fn get_ice_by_route_and_policy(
+        &self,
+        state: &State,
+        route: &Route,
+        policy: &Policy,
+    ) -> Vec<u8> {
+        let mut turn = state.len;
+        let mut ice = Vec::new();
+        for &p in &route.path {
+            turn += 1;
+            if p == -1 {
+                continue; // 本来は入り得ない
+            }
+            if is_store(p as usize) {
+                return ice; // 最後に入る
+            } else {
+                let is_red = state.isRed[p as usize] || (turn >= policy.dye_thres[p as usize]);
+                // let is_red = state.isRed[p as usize]; // 本来はだめ！
+                turn += 1;
+                ice.push(if is_red { 1 } else { 0 });
+            }
+        }
+        ice // 到達しないはず
+    }
+
+    fn find_route(
+        &self,
+        pre: &PreCompute,
+        rng: &mut Random,
+        state: &State,
+        policy: &Policy,
+    ) -> Option<Route> {
         let (curr, _) = state.get_last2();
         for route in &pre.routes[curr] {
             if !state.check_add_route(route) {
                 continue;
             }
-            let ice = state.get_ice_by_route(route);
+            let ice = self.get_ice_by_route_and_policy(state, route, policy);
             if !state.stored[route.to].find(&ice) {
                 return Some(route.clone());
+            }
+        }
+        // なくても規定ターン以内ならやり直す
+        if state.len < 8000 {
+            for route in &pre.routes[curr] {
+                if state.check_add_route(route) {
+                    return Some(route.clone());
+                }
             }
         }
         return None;
     }
 
-    fn solve(&self, timer: &Timer) -> State {
-        let pre = self.pre_compute(50, 20);
+    fn gen_ans_by_policy(&self, pre: &PreCompute, rng: &mut Random, policy: &Policy) -> State {
         let mut state = State::new();
-        while let Some(route) = self.find_route(&pre, &state)
-            && timer.get_time() < TL
-        {
-            state.add_route(route);
+        let mut isRed = [false; N];
+        while let Some(route) = self.find_route(&pre, rng, &state, policy) {
+            let mut turn = state.len;
+            let mut new_path = Vec::new(); // 塗り替えを行うようにした path
+            // gen_ans_by_policy 内のループ修正
+            for &p in &route.path {
+                let p_idx = p as usize;
+                if is_store(p_idx) {
+                    new_path.push(p as i32);
+                    turn += 1;
+                } else {
+                    new_path.push(p as i32);
+                    turn += 1;
+                    // まだ赤くない、かつ閾値を超えていたら塗り替えアクションを挿入
+                    if !isRed[p_idx] && turn + 1 >= policy.dye_thres[p_idx] {
+                        new_path.push(-1); // 塗り替え
+                        isRed[p_idx] = true;
+                        turn += 1;
+                    }
+                }
+            }
+            let new_route = Route::new(route.from, route.to, new_path);
+            if state.check_add_route(&new_route) {
+                state.add_route(new_route);
+            } else {
+                break;
+            }
         }
+        eprintln!("Generated length: {}", state.len);
         self.random_walk_to_fill(&mut state);
         state
+    }
+
+    fn solve(&self, timer: &Timer) -> State {
+        let pre = self.pre_compute(200, 20);
+        let mut rng = Random::new(0);
+        let mut best_policy = Policy { dye_thres: [0; N] };
+        // let mut best_policy = Policy { dye_thres: [2; N] };
+        for i in 0..N {
+            if !is_store(i) {
+                best_policy.dye_thres[i] = rng.get(0..8000);
+            }
+        }
+        let mut best_state = self.gen_ans_by_policy(&pre, &mut rng, &best_policy);
+
+        // while let Some(route) = self.find_route(&pre, &state)
+        //     && timer.get_time() < TL
+        // {
+        //     state.add_route(route);
+        // }
+        // self.random_walk_to_fill(&mut state);
+        // state
+        return best_state;
     }
 }
 
